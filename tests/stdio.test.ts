@@ -12,11 +12,20 @@ describe('stdio MCP contract', () => {
 
   beforeAll(async () => {
     configDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'youtube-plugin-stdio-'));
+    const accounts = path.join(configDirectory, 'accounts');
+    fs.mkdirSync(accounts);
+    fs.writeFileSync(path.join(accounts, 'test.json'), JSON.stringify({ access_token: 'fake-access-token' }));
     transport = new StdioClientTransport({
       command: process.execPath,
-      args: [path.resolve('dist/index.js')],
+      args: ['--import', new URL('./fixtures/google-requests.mjs', import.meta.url).href, path.resolve('dist/index.js')],
       cwd: process.cwd(),
-      env: { ...process.env, YOUTUBE_PLUGIN_TOOLSET: 'full', YOUTUBE_PLUGIN_CONFIG_DIR: configDirectory },
+      env: {
+        ...process.env,
+        GOOGLE_CLIENT_ID: 'test-id',
+        GOOGLE_CLIENT_SECRET: 'test-secret',
+        YOUTUBE_PLUGIN_TOOLSET: 'full',
+        YOUTUBE_PLUGIN_CONFIG_DIR: configDirectory,
+      },
       stderr: 'pipe',
     });
     client = new Client({ name: 'youtube-plugin-contract-test', version: '1.0.0' });
@@ -64,5 +73,28 @@ describe('stdio MCP contract', () => {
       arguments: { videoId: 'video-id', publishAt: 'tomorrow' },
     });
     expect(result.isError).toBe(true);
+  });
+
+  it('returns all results and the next page token for a large API page', async () => {
+    const result = await client.callTool({
+      name: 'youtube_search_youtube', arguments: { query: 'example', maxResults: 50, account: 'test' },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent?.nextPageToken).toBe('next-search-page');
+    expect(result.structuredContent?.results).toHaveLength(50);
+  });
+
+  it('returns success for a completed mutation when the quota ledger cannot be saved', async () => {
+    const ledger = path.join(configDirectory, 'quota-ledger.json');
+    fs.rmSync(ledger, { force: true });
+    fs.mkdirSync(ledger);
+    try {
+      const result = await client.callTool({ name: 'accounts_set_default', arguments: { targetAccount: 'test' } });
+      expect(result.isError).not.toBe(true);
+      expect(result.structuredContent).toEqual({ success: true, defaultAccount: 'test' });
+      expect(fs.readFileSync(path.join(configDirectory, 'default-account'), 'utf8')).toBe('test');
+    } finally {
+      fs.rmdirSync(ledger);
+    }
   });
 });

@@ -76,20 +76,18 @@ function isLocalMedia(name: string): boolean {
 }
 
 function serializeResult(value: unknown): { text: string; structuredContent?: Record<string, unknown> } {
-  const json = JSON.stringify(value ?? null);
-  if (json.length <= 16_000) {
-    const objectValue = value && typeof value === 'object' && !Array.isArray(value)
-      ? value as Record<string, unknown>
-      : undefined;
-    return { text: json, ...(objectValue ? { structuredContent: objectValue } : {}) };
+  const objectValue = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+  return { text: JSON.stringify(value ?? null), ...(objectValue ? { structuredContent: objectValue } : {}) };
+}
+
+function recordQuotaSafely(toolName: string): void {
+  try {
+    recordQuotaEstimate(toolName);
+  } catch {
+    console.error(`Unable to record the local quota estimate for ${toolName}.`);
   }
-  return {
-    text: JSON.stringify({
-      truncated: true,
-      serializedCharacters: json.length,
-      message: 'Result omitted because it exceeds the response limit. Narrow the query or use pagination.',
-    }),
-  };
 }
 
 for (const [name, tool] of selectedTools) {
@@ -112,7 +110,7 @@ for (const [name, tool] of selectedTools) {
       try {
         const validated = tool.inputSchema.parse(args);
         const result = await runWithAccount(args.account as string | undefined, () => tool.handler(validated));
-        recordQuotaEstimate(nameInProtocol);
+        recordQuotaSafely(nameInProtocol);
         const serialized = serializeResult(result);
         return {
           content: [{ type: 'text' as const, text: serialized.text }],
@@ -148,7 +146,7 @@ if (configuredToolset === 'router') {
       try {
         const validated = tool.inputSchema.parse(params);
         const result = await runWithAccount(params.account as string | undefined, () => tool.handler(validated));
-        recordQuotaEstimate(`youtube_${String(action)}`);
+        recordQuotaSafely(`youtube_${String(action)}`);
         const serialized = serializeResult(result);
         return {
           content: [{ type: 'text' as const, text: serialized.text }],

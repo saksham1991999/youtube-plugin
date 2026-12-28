@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import * as fs from 'fs';
 import * as path from 'path';
-import { getYoutubeService } from './auth.js';
+import type { youtube_v3 } from 'googleapis';
+import { getAuthClient, getYoutubeService } from './auth.js';
+import { uploadVideoResumable } from './resumable-upload.js';
 
 export const videosBaseTools = {
 
@@ -166,8 +168,12 @@ export const videosBaseTools = {
       defaultLanguage: z.string().optional().describe('Default language code (e.g., "en")'),
     }),
     handler: async (args: any) => {
+      const updateSnippet = [args.title, args.description, args.tags, args.categoryId, args.defaultLanguage]
+        .some((value) => value !== undefined);
+      const updateStatus = args.privacyStatus !== undefined || args.madeForKids !== undefined;
+      const part = [...(updateSnippet ? ['snippet'] : []), ...(updateStatus ? ['status'] : [])];
+      if (part.length === 0) throw new Error('Provide at least one video field to update.');
       const yt = await getYoutubeService();
-
       const current = await yt.videos.list({
         part: ['snippet', 'status'],
         id: [args.videoId],
@@ -176,35 +182,45 @@ export const videosBaseTools = {
       const video = current.data.items?.[0];
       if (!video) throw new Error(`Video not found: ${args.videoId}`);
 
-      const snippet = video.snippet || {};
-      const status = video.status || {};
+      const requestBody: youtube_v3.Schema$Video = { id: args.videoId };
+      if (updateSnippet) {
+        const snippet = video.snippet;
+        requestBody.snippet = {
+          title: args.title ?? snippet?.title,
+          categoryId: args.categoryId ?? snippet?.categoryId,
+          description: args.description ?? snippet?.description,
+          tags: args.tags ?? snippet?.tags,
+          defaultLanguage: args.defaultLanguage ?? snippet?.defaultLanguage,
+          defaultAudioLanguage: snippet?.defaultAudioLanguage,
+        };
+      }
+      if (updateStatus) {
+        const status = video.status;
+        const privacyStatus = args.privacyStatus ?? status?.privacyStatus;
+        requestBody.status = {
+          privacyStatus,
+          ...(privacyStatus === 'private' && status?.publishAt ? { publishAt: status.publishAt } : {}),
+          license: status?.license,
+          embeddable: status?.embeddable,
+          publicStatsViewable: status?.publicStatsViewable,
+          selfDeclaredMadeForKids: args.madeForKids ?? status?.selfDeclaredMadeForKids,
+          containsSyntheticMedia: status?.containsSyntheticMedia,
+        };
+      }
 
-      if (args.title !== undefined) snippet.title = args.title;
-      if (args.description !== undefined) snippet.description = args.description;
-      if (args.tags !== undefined) snippet.tags = args.tags;
-      if (args.categoryId !== undefined) snippet.categoryId = args.categoryId;
-      if (args.defaultLanguage !== undefined) snippet.defaultLanguage = args.defaultLanguage;
-
-      if (args.privacyStatus !== undefined) status.privacyStatus = args.privacyStatus;
-      if (args.madeForKids !== undefined) status.madeForKids = args.madeForKids;
-
-      const res = await yt.videos.update({
-        part: ['snippet', 'status'],
-        requestBody: {
-          id: args.videoId,
-          snippet,
-          status,
-        },
-      });
+      const res = await yt.videos.update({ part, requestBody });
+      const snippet = res.data.snippet ?? video.snippet;
+      const status = res.data.status ?? video.status;
 
       return {
         success: true,
         video: {
           id: res.data.id,
-          title: res.data.snippet?.title,
-          description: res.data.snippet?.description?.substring(0, 200),
-          tags: res.data.snippet?.tags,
-          privacyStatus: res.data.status?.privacyStatus,
+          title: snippet?.title,
+          description: snippet?.description?.substring(0, 200),
+          tags: snippet?.tags,
+          privacyStatus: status?.privacyStatus,
+          selfDeclaredMadeForKids: status?.selfDeclaredMadeForKids,
         },
       };
     },
@@ -246,7 +262,6 @@ export const videosBaseTools = {
         .describe('Optional future publish time (RFC3339). Scheduled uploads must use private privacyStatus.'),
     }),
     handler: async (args: any) => {
-      const yt = await getYoutubeService();
       if (args.publishAt) {
         if (Date.parse(args.publishAt) <= Date.now()) throw new Error('publishAt must be a future RFC3339 date-time.');
         if (args.privacyStatus !== 'private') throw new Error('Scheduled uploads must have privacyStatus="private".');
@@ -257,9 +272,6 @@ export const videosBaseTools = {
       if (!fs.existsSync(resolvedPath)) {
         throw new Error(`File not found: ${resolvedPath}`);
       }
-
-      const stat = fs.statSync(resolvedPath);
-      const fileSizeMB = (stat.size / (1024 * 1024)).toFixed(1);
 
       // Detect mime type from extension
       const ext = path.extname(resolvedPath).toLowerCase();
@@ -280,50 +292,40 @@ export const videosBaseTools = {
         throw new Error(`Unsupported video format: ${ext}. Supported: ${Object.keys(mimeMap).join(', ')}`);
       }
 
-      const fileStream = fs.createReadStream(resolvedPath);
-
-      const res = await yt.videos.insert({
-        part: ['snippet', 'status'],
-        notifySubscribers: args.notifySubscribers,
-        requestBody: {
-          snippet: {
-            title: args.title,
-            description: args.description,
-            tags: args.tags,
-            categoryId: args.categoryId,
-            defaultLanguage: args.defaultLanguage,
-          },
-          status: {
-            privacyStatus: args.privacyStatus,
-            madeForKids: args.madeForKids,
-            selfDeclaredMadeForKids: args.madeForKids,
-            ...(args.publishAt ? { publishAt: args.publishAt } : {}),
-          },
+      const { video, fileSize } = await uploadVideoResumable(await getAuthClient(), resolvedPath, mimeType, args.notifySubscribers, {
+        snippet: {
+          title: args.title,
+          description: args.description,
+          tags: args.tags,
+          categoryId: args.categoryId,
+          defaultLanguage: args.defaultLanguage,
         },
-        media: {
-          mimeType,
-          body: fileStream,
+        status: {
+          privacyStatus: args.privacyStatus,
+          selfDeclaredMadeForKids: args.madeForKids,
+          ...(args.publishAt ? { publishAt: args.publishAt } : {}),
         },
       });
 
-      const videoId = res.data.id;
+      const videoId = video.id;
       const result: any = {
         success: true,
         video: {
           id: videoId,
-          title: res.data.snippet?.title,
-          description: res.data.snippet?.description?.substring(0, 200),
-          privacyStatus: res.data.status?.privacyStatus,
-          uploadStatus: res.data.status?.uploadStatus,
+          title: video.snippet?.title,
+          description: video.snippet?.description?.substring(0, 200),
+          privacyStatus: video.status?.privacyStatus,
+          uploadStatus: video.status?.uploadStatus,
           url: `https://www.youtube.com/watch?v=${videoId}`,
           studioUrl: `https://studio.youtube.com/video/${videoId}/edit`,
         },
-        fileSize: `${fileSizeMB} MB`,
+        fileSize: `${(fileSize / (1024 * 1024)).toFixed(1)} MB`,
       };
 
       // Optionally add to playlist
       if (args.playlistId && videoId) {
         try {
+          const yt = await getYoutubeService();
           await yt.playlistItems.insert({
             part: ['snippet'],
             requestBody: {

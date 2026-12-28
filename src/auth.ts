@@ -5,6 +5,7 @@ import {
   listAccountAliases,
   readAccountTokens,
   resolveAccount,
+  validateAccountAlias,
   writeAccountTokens,
   type StoredTokens,
 } from './accounts.js';
@@ -35,13 +36,16 @@ function getCredentials() {
 
 export async function getAuthClient(account?: string): Promise<OAuth2Client> {
   const alias = resolveAccount(account ?? getRequestedAccount());
+  const tokens = readAccountTokens(alias);
+  if (!tokens) throw new Error(`No credentials found for account "${alias}". Run \`npm run auth -- ${alias}\` to authorize.`);
+
   let client = clients.get(alias);
-  if (client) {
+  if (client && client.credentials.refresh_token === tokens.refresh_token &&
+    client.credentials.access_token === tokens.access_token) {
     if (client.credentials.expiry_date && client.credentials.expiry_date <= Date.now() + 60_000) {
       try {
         const { credentials } = await client.refreshAccessToken();
         client.setCredentials(credentials);
-        writeAccountTokens(alias, credentials as StoredTokens);
       } catch (error) {
         throw new Error(`OAuth refresh failed for account "${alias}". Run \`npm run auth -- ${alias}\` to reconnect. ${errorMessage(error)}`);
       }
@@ -49,22 +53,26 @@ export async function getAuthClient(account?: string): Promise<OAuth2Client> {
     return client;
   }
 
-  const tokens = readAccountTokens(alias);
-  if (!tokens) throw new Error(`No credentials found for account "${alias}". Run \`npm run auth -- ${alias}\` to authorize.`);
-
   const { clientId, clientSecret } = getCredentials();
   client = new google.auth.OAuth2(clientId, clientSecret, 'http://localhost');
   client.setCredentials(tokens);
-  client.on('tokens', (newTokens) => writeAccountTokens(alias, newTokens as StoredTokens));
+  const newClient = client;
+  client.on('tokens', (newTokens) => {
+    const stored = readAccountTokens(alias);
+    if (clients.get(alias) === newClient && stored &&
+      stored.refresh_token === newClient.credentials.refresh_token &&
+      stored.access_token === newClient.credentials.access_token) {
+      writeAccountTokens(alias, newTokens as StoredTokens, { refresh: true });
+    }
+  });
   clients.set(alias, client);
 
   if (client.credentials.expiry_date && client.credentials.expiry_date <= Date.now() + 60_000) {
     try {
       const { credentials } = await client.refreshAccessToken();
       client.setCredentials(credentials);
-      writeAccountTokens(alias, credentials as StoredTokens);
     } catch (error) {
-      clients.delete(alias);
+      if (clients.get(alias) === client) clients.delete(alias);
       throw new Error(`Stored OAuth token expired for account "${alias}". Run \`npm run auth -- ${alias}\` to reconnect. ${errorMessage(error)}`);
     }
   }
@@ -84,9 +92,7 @@ export async function getYoutubeReportingService() {
 }
 
 export function getAuthUrl(account = 'default', options: { includeMembershipScope?: boolean } = {}): string {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(account)) {
-    throw new Error('Account alias must be 1-64 letters, numbers, underscores, or hyphens.');
-  }
+  validateAccountAlias(account);
   const { clientId, clientSecret } = getCredentials();
   const client = new google.auth.OAuth2(clientId, clientSecret, 'http://localhost');
   return client.generateAuthUrl({
@@ -108,9 +114,7 @@ export function requireCurrentScope(scope: string, capability: string): void {
 }
 
 export async function exchangeCode(code: string, account = 'default'): Promise<void> {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(account)) {
-    throw new Error('Account alias must be 1-64 letters, numbers, underscores, or hyphens.');
-  }
+  validateAccountAlias(account);
   const { clientId, clientSecret } = getCredentials();
   const client = new google.auth.OAuth2(clientId, clientSecret, 'http://localhost');
   const { tokens } = await client.getToken(code);

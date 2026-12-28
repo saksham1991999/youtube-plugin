@@ -38,6 +38,7 @@ type PreparedOutput = {
   finalPath: string;
   temporaryPath: string;
   overwrite: boolean;
+  inputPaths: string[];
 };
 
 function ffmpegBinary(): string {
@@ -111,27 +112,7 @@ async function prepareOutput(
       : 'outputPath must include a file extension.');
   }
 
-  let existing: Awaited<ReturnType<typeof fs.lstat>> | undefined;
-  try {
-    existing = await fs.lstat(finalPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw new Error('Unable to inspect outputPath.');
-    }
-  }
-  if (existing) {
-    if (existing.isSymbolicLink() || !existing.isFile()) {
-      throw new Error('outputPath already exists and is not a regular file.');
-    }
-    if (!overwrite) throw new Error('outputPath already exists. Set overwrite: true to replace it.');
-  }
-
-  for (const forbiddenPath of forbiddenPaths) {
-    if (path.resolve(forbiddenPath) === finalPath) {
-      throw new Error('outputPath must not overwrite an input file.');
-    }
-  }
-
+  await checkOutputTarget(finalPath, overwrite, forbiddenPaths);
   return {
     finalPath,
     temporaryPath: path.join(
@@ -139,11 +120,35 @@ async function prepareOutput(
       `${path.basename(finalPath, path.extname(finalPath))}.mcp-${randomUUID()}${path.extname(finalPath)}`,
     ),
     overwrite,
+    inputPaths: forbiddenPaths,
   };
+}
+
+async function checkOutputTarget(finalPath: string, overwrite: boolean, inputPaths: string[]): Promise<void> {
+  let existing;
+  try {
+    existing = await fs.lstat(finalPath, { bigint: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw new Error('Unable to inspect outputPath.');
+    }
+  }
+  if (!existing) return;
+  if (!existing.isFile()) throw new Error('outputPath already exists and is not a regular file.');
+  if (!overwrite) throw new Error('outputPath already exists. Set overwrite: true to replace it.');
+
+  const realTarget = await fs.realpath(finalPath);
+  for (const inputPath of inputPaths) {
+    const input = await fs.stat(inputPath, { bigint: true });
+    if (inputPath === realTarget || (existing.ino !== 0n && existing.ino === input.ino && existing.dev === input.dev)) {
+      throw new Error('outputPath must not overwrite an input file.');
+    }
+  }
 }
 
 async function commitOutput(output: PreparedOutput): Promise<void> {
   if (output.overwrite) {
+    await checkOutputTarget(output.finalPath, true, output.inputPaths);
     await fs.rename(output.temporaryPath, output.finalPath);
     return;
   }
@@ -280,9 +285,11 @@ async function processToOutput(
   output: PreparedOutput,
   options: string[],
   timeoutMs: number,
+  verifyOutput?: (temporaryPath: string) => Promise<void>,
 ): Promise<void> {
   try {
     await runProcess(ffmpegBinary(), ffmpegArgs([...options, output.temporaryPath]), timeoutMs, 0);
+    await verifyOutput?.(output.temporaryPath);
     await commitOutput(output);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
@@ -296,13 +303,12 @@ async function processToOutput(
 
 function escapeFilterPath(filePath: string): string {
   if (/[\r\n]/.test(filePath)) throw new Error('Subtitle paths cannot contain line breaks.');
-  return filePath.replace(/\\/g, '\\\\')
-    .replace(/'/g, "\\'")
-    .replace(/:/g, '\\:')
-    .replace(/,/g, '\\,')
-    .replace(/\[/g, '\\[')
-    .replace(/\]/g, '\\]');
+  // FFmpeg parses the filter graph before it parses the filter's filename option.
+  const optionValue = filePath.replace(/[\\':\s]/g, '\\$&');
+  return optionValue.replace(/[\\'\[\],;\s]/g, '\\$&');
 }
+
+const webmVideoCodecs = new Set(['av1', 'vp8', 'vp9']);
 
 const outputOptions = {
   overwrite: z.boolean().default(false).describe('Replace an existing regular output file only when true'),
@@ -353,7 +359,7 @@ export const mediaTools = {
       const video = await inputFile(args.videoPath, 'videoPath');
       const audio = await inputFile(args.audioPath, 'audioPath');
       const output = await prepareOutput(args.outputPath, args.overwrite, [video, audio]);
-      mediaOutputExtension(output.finalPath);
+      const webm = mediaOutputExtension(output.finalPath) === '.webm';
       const [videoProbe, audioProbe] = await Promise.all([
         probeJson(video, timeoutMs),
         probeJson(audio, timeoutMs),
@@ -367,6 +373,9 @@ export const mediaTools = {
       }
       const duration = mediaDuration(videoProbe);
       if (!duration) throw new Error('Could not determine the video duration.');
+      const videoCodec = streams.find((stream) => stream.codec_type === 'video')?.codec_name;
+      const codecs = ['-c:v', webm && !webmVideoCodecs.has(videoCodec ?? '') ? 'libvpx-vp9' : 'copy',
+        '-c:a', webm ? 'libopus' : 'aac', '-b:a', '192k'];
 
       let options: string[];
       if (streams.some((stream) => stream.codec_type === 'audio')) {
@@ -378,9 +387,7 @@ export const mediaTools = {
             `[1:a:0]volume=${args.musicVolume}[music];[music][0:a:0]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=300[ducked];[0:a:0][ducked]amix=inputs=2:duration=longest:dropout_transition=2[mix]`,
             '-map', '0:v:0',
             '-map', '[mix]',
-            '-c:v', 'copy',
-            '-c:a', 'aac',
-            '-b:a', '192k',
+            ...codecs,
             '-t', String(duration),
           ];
         } else {
@@ -391,9 +398,7 @@ export const mediaTools = {
             `[1:a:0]volume=${args.musicVolume}[music];[0:a:0][music]amix=inputs=2:duration=longest:dropout_transition=2[mix]`,
             '-map', '0:v:0',
             '-map', '[mix]',
-            '-c:v', 'copy',
-            '-c:a', 'aac',
-            '-b:a', '192k',
+            ...codecs,
             '-t', String(duration),
           ];
         }
@@ -403,9 +408,7 @@ export const mediaTools = {
           '-i', audio,
           '-map', '0:v:0',
           '-map', '1:a:0',
-          '-c:v', 'copy',
-          '-c:a', 'aac',
-          '-b:a', '192k',
+          ...codecs,
           '-af', `volume=${args.musicVolume}`,
           '-t', String(duration),
         ];
@@ -422,7 +425,7 @@ export const mediaTools = {
   },
 
   normalize_loudness: {
-    description: 'Normalize local media audio loudness with FFmpeg loudnorm while copying video streams.',
+    description: 'Normalize local media audio loudness with FFmpeg loudnorm. Re-encode video if required for WebM output.',
     inputSchema: z.object({
       inputPath: z.string().describe('Absolute path to local media with audio'),
       outputPath: z.string().describe('Absolute output path in an existing, user-selected directory'),
@@ -435,18 +438,19 @@ export const mediaTools = {
       const timeoutMs = timeoutValue(args.timeoutSeconds);
       const source = await inputFile(args.inputPath, 'inputPath');
       const output = await prepareOutput(args.outputPath, args.overwrite, [source]);
-      mediaOutputExtension(output.finalPath);
+      const webm = mediaOutputExtension(output.finalPath) === '.webm';
       const probe = await probeJson(source, timeoutMs);
       if (!(probe.streams ?? []).some((stream) => stream.codec_type === 'audio')) {
         throw new Error('inputPath does not contain an audio stream.');
       }
       const filter = `loudnorm=I=${args.integratedLufs}:LRA=${args.loudnessRange}:TP=${args.truePeakDb}`;
+      const recodeVideo = webm && probe.streams?.some((stream) => stream.codec_type === 'video' && !webmVideoCodecs.has(stream.codec_name ?? ''));
       await processToOutput(output, [
         '-i', source,
-        '-map', '0',
-        '-c:v', 'copy',
-        '-c:a', 'aac',
-        '-c:s', 'copy',
+        ...(webm ? ['-map', '0:v?', '-map', '0:a', '-map', '0:s?'] : ['-map', '0']),
+        '-c:v', recodeVideo ? 'libvpx-vp9' : 'copy',
+        '-c:a', webm ? 'libopus' : 'aac',
+        '-c:s', webm ? 'webvtt' : 'copy',
         '-af', filter,
       ], timeoutMs);
       return { success: true, outputPath: output.finalPath, targetLufs: args.integratedLufs };
@@ -493,20 +497,18 @@ export const mediaTools = {
       const source = await inputFile(args.inputPath, 'inputPath');
       const subtitles = await inputFile(args.subtitlesPath, 'subtitlesPath');
       const output = await prepareOutput(args.outputPath, args.overwrite, [source, subtitles]);
-      mediaOutputExtension(output.finalPath);
+      const webm = mediaOutputExtension(output.finalPath) === '.webm';
       const probe = await probeJson(source, timeoutMs);
       if (!(probe.streams ?? []).some((stream) => stream.codec_type === 'video')) {
         throw new Error('inputPath does not contain a video stream.');
       }
       await processToOutput(output, [
         '-i', source,
-        '-vf', `subtitles=filename='${escapeFilterPath(subtitles)}'`,
-        '-map', '0',
-        '-c:v', 'libx264',
-        '-preset', 'medium',
-        '-crf', '20',
-        '-c:a', 'copy',
-        '-c:s', 'copy',
+        '-vf', `subtitles=filename=${escapeFilterPath(subtitles)}`,
+        ...(webm ? ['-map', '0:v', '-map', '0:a?', '-map', '0:s?'] : ['-map', '0']),
+        ...(webm ? ['-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0'] : ['-c:v', 'libx264', '-preset', 'medium', '-crf', '20']),
+        '-c:a', webm ? 'libopus' : 'copy',
+        '-c:s', webm ? 'webvtt' : 'copy',
       ], timeoutMs);
       return { success: true, outputPath: output.finalPath };
     },
@@ -525,10 +527,13 @@ export const mediaTools = {
       const timeoutMs = timeoutValue(args.timeoutSeconds);
       const source = await inputFile(args.inputPath, 'inputPath');
       const output = await prepareOutput(args.outputPath, args.overwrite, [source]);
-      mediaOutputExtension(output.finalPath);
+      const webm = mediaOutputExtension(output.finalPath) === '.webm';
       const probe = await probeJson(source, timeoutMs);
-      if (!(probe.streams ?? []).some((stream) => stream.codec_type === 'video')) {
-        throw new Error('inputPath does not contain a video stream.');
+      const video = probe.streams?.find((stream) => stream.codec_type === 'video');
+      if (!video) throw new Error('inputPath does not contain a video stream.');
+      const duration = mediaDuration({ streams: [video] }) ?? mediaDuration(probe);
+      if (duration !== undefined && args.startSeconds >= duration) {
+        throw new Error('startSeconds must be earlier than the end of the input video.');
       }
       await processToOutput(output, [
         '-i', source,
@@ -536,11 +541,14 @@ export const mediaTools = {
         '-t', String(args.durationSeconds),
         '-map', '0:v:0',
         '-map', '0:a?',
-        '-c:v', 'libx264',
-        '-preset', 'veryfast',
-        '-crf', '20',
-        '-c:a', 'aac',
-      ], timeoutMs);
+        ...(webm ? ['-c:v', 'libvpx-vp9', '-crf', '30', '-b:v', '0'] : ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20']),
+        '-c:a', webm ? 'libopus' : 'aac',
+      ], timeoutMs, async (temporaryPath) => {
+        const result = await probeJson(temporaryPath, timeoutMs);
+        if (!result.streams?.some((stream) => stream.codec_type === 'video')) {
+          throw new Error('The requested time range contains no video frames.');
+        }
+      });
       return {
         success: true,
         outputPath: output.finalPath,

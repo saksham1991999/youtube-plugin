@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -11,6 +11,7 @@ import {
   setDefaultAccount,
   writeAccountTokens,
 } from '../src/accounts.js';
+import { forgetAuthClient, getAuthClient, MEMBERSHIPS_SCOPE, requireCurrentScope } from '../src/auth.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -23,6 +24,7 @@ function useTemporaryConfig() {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   delete process.env.YOUTUBE_PLUGIN_CONFIG_DIR;
   delete process.env.YOUTUBE_PLUGIN_ACCOUNT;
   for (const directory of temporaryDirectories.splice(0)) {
@@ -44,11 +46,53 @@ describe('named account storage', () => {
     }
   });
 
-  it('preserves refresh tokens when Google omits them during refresh', () => {
+  it('preserves the refresh token and granted scopes during an OAuth refresh', async () => {
     useTemporaryConfig();
-    writeAccountTokens('main', { access_token: 'first', refresh_token: 'keep-me' });
-    writeAccountTokens('main', { access_token: 'refreshed' });
-    expect(readAccountTokens('main')).toMatchObject({ access_token: 'refreshed', refresh_token: 'keep-me' });
+    vi.stubEnv('GOOGLE_CLIENT_ID', 'test-id');
+    vi.stubEnv('GOOGLE_CLIENT_SECRET', 'test-secret');
+    writeAccountTokens('main', { access_token: 'first', refresh_token: 'keep-me', scope: MEMBERSHIPS_SCOPE });
+    const auth = await getAuthClient('main');
+    const request = vi.spyOn(auth.transporter, 'request').mockResolvedValue({
+      data: { access_token: 'refreshed', expires_in: 3600 },
+    } as never);
+    try {
+      auth.credentials.expiry_date = 1;
+      await getAuthClient('main');
+      expect(request).toHaveBeenCalledOnce();
+      expect(readAccountTokens('main')).toMatchObject({
+        access_token: 'refreshed', refresh_token: 'keep-me', scope: MEMBERSHIPS_SCOPE,
+      });
+      expect(() => requireCurrentScope(MEMBERSHIPS_SCOPE, 'Memberships')).not.toThrow();
+    } finally {
+      request.mockRestore();
+      forgetAuthClient('main');
+    }
+  });
+
+  it('replaces scopes and refresh tokens when an account is reauthorized', () => {
+    useTemporaryConfig();
+    writeAccountTokens('main', { access_token: 'first', refresh_token: 'previous', scope: MEMBERSHIPS_SCOPE });
+    writeAccountTokens('main', { access_token: 'new' });
+    expect(readAccountTokens('main')).toEqual({ access_token: 'new' });
+  });
+
+  it('rejects case variants before resolving cached credentials or changing storage', async () => {
+    useTemporaryConfig();
+    vi.stubEnv('GOOGLE_CLIENT_ID', 'test-id');
+    vi.stubEnv('GOOGLE_CLIENT_SECRET', 'test-secret');
+    writeAccountTokens('Brand-A', { access_token: 'first-channel' });
+    try {
+      const original = await getAuthClient('Brand-A');
+      expect(() => writeAccountTokens('brand-a', { access_token: 'other-channel' })).toThrow(/differs only by case/);
+      expect(() => removeAccount('brand-a')).toThrow(/differs only by case/);
+      await expect(getAuthClient('brand-a')).rejects.toThrow(/differs only by case/);
+      expect(await getAuthClient('Brand-A')).toBe(original);
+      expect(readAccountTokens('Brand-A')?.access_token).toBe('first-channel');
+      writeAccountTokens('Brand-A', { access_token: 'reauthorized' });
+      expect((await getAuthClient('Brand-A')).credentials.access_token).toBe('reauthorized');
+    } finally {
+      forgetAuthClient('Brand-A');
+    }
   });
 
   it('requires an explicit selection when multiple accounts exist', () => {

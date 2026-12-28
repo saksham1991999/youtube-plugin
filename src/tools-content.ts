@@ -118,7 +118,6 @@ export const contentTools = {
               license: video.status.license,
               embeddable: video.status.embeddable,
               publicStatsViewable: video.status.publicStatsViewable,
-              madeForKids: video.status.madeForKids,
               selfDeclaredMadeForKids: video.status.selfDeclaredMadeForKids,
             },
           },
@@ -206,27 +205,24 @@ export const contentTools = {
   },
 
   update_caption_track: {
-    description: 'Update caption track metadata and/or replace its media from a local absolute path. Supply at least one change.',
+    description: 'Change a caption track’s draft status or replace its media from a local absolute path.',
     inputSchema: z.object({
       captionTrackId: z.string().min(1).describe('Caption track ID'),
-      name: z.string().max(150).optional().describe('New caption track name'),
+      name: z.never({ invalid_type_error: 'YouTube does not support renaming an existing caption track.' }).optional(),
       isDraft: z.boolean().optional().describe('Whether the track should remain a draft'),
       filePath: absolutePath.optional().describe('Optional absolute path to replacement caption media'),
-    }).refine((args) => args.name !== undefined || args.isDraft !== undefined || args.filePath !== undefined, {
-      message: 'Supply name, isDraft, or filePath to update.',
+    }).refine((args) => args.isDraft !== undefined || args.filePath !== undefined, {
+      message: 'Supply isDraft or filePath to update.',
     }),
     handler: async (args: any) => {
       const upload = args.filePath ? await getCaptionUpload(args.filePath) : undefined;
       const yt = await getYoutubeService();
       try {
         const response = await yt.captions.update({
-          part: ['snippet'],
+          part: args.isDraft === undefined ? ['id'] : ['snippet'],
           requestBody: {
             id: args.captionTrackId,
-            snippet: {
-              name: args.name,
-              isDraft: args.isDraft,
-            },
+            ...(args.isDraft === undefined ? {} : { snippet: { isDraft: args.isDraft } }),
           },
           ...(upload ? { media: { mimeType: upload.mimeType, body: fs.createReadStream(upload.resolvedPath) } } : {}),
         });

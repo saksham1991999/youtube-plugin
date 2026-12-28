@@ -45,11 +45,11 @@ export const analyticsBaseTools = {
   },
 
   get_top_videos: {
-    description: 'Get your top-performing videos by views, watch time, or other metrics',
+    description: 'Rank videos by views, watch time, or subscribers gained. Results also include likes and comments.',
     inputSchema: z.object({
       startDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('Start date (YYYY-MM-DD)'),
       endDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).describe('End date (YYYY-MM-DD)'),
-      metric: z.enum(['views', 'estimatedMinutesWatched', 'likes', 'comments', 'subscribersGained']).optional().default('views').describe('Metric to rank by'),
+      metric: z.enum(['views', 'estimatedMinutesWatched', 'subscribersGained']).optional().default('views').describe('Metric to rank by'),
       maxResults: z.number().int().min(1).max(200).optional().default(10).describe('Number of top videos'),
     }).refine((args) => args.endDate >= args.startDate, {
       path: ['endDate'],
@@ -73,13 +73,12 @@ export const analyticsBaseTools = {
 
       if (videoIds.length > 0) {
         const yt = await getYoutubeService();
-        const videos = await yt.videos.list({
-          part: ['snippet'],
-          id: videoIds,
-        });
-        videos.data.items?.forEach((v: any) => {
-          videoMap[v.id!] = v.snippet?.title || 'Unknown';
-        });
+        for (let i = 0; i < videoIds.length; i += 50) {
+          const videos = await yt.videos.list({ part: ['snippet'], id: videoIds.slice(i, i + 50) });
+          for (const video of videos.data.items ?? []) {
+            if (video.id && video.snippet?.title) videoMap[video.id] = video.snippet.title;
+          }
+        }
       }
 
       const metricNames = res.data.columnHeaders?.map((header: any) => header.name).slice(1) || [];

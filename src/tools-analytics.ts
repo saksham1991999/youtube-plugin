@@ -145,7 +145,7 @@ export const analyticsTools = {
       startDate,
       endDate,
       metrics: 'views,estimatedMinutesWatched',
-      dimensions: 'trafficSourceType',
+      dimensions: 'insightTrafficSourceType',
       sort: '-views',
       maxResults: 200,
     }, { startDate, endDate }),

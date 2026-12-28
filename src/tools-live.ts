@@ -110,8 +110,7 @@ export const liveTools = {
       const yt = await getYoutubeService();
       const res = await liveCall('list live broadcasts', () => yt.liveBroadcasts.list({
         part: ['snippet', 'status', 'contentDetails'],
-        mine: true,
-        broadcastStatus: args.status,
+        ...(args.status === 'all' ? { mine: true } : { broadcastStatus: args.status }),
         maxResults: args.maxResults,
         pageToken: args.pageToken,
       }));
@@ -358,7 +357,7 @@ export const liveTools = {
     description: 'List messages in an active live chat.',
     inputSchema: z.object({
       liveChatId: z.string().min(1),
-      maxResults: maxResults(50, 200),
+      maxResults: z.number().int().min(200).max(2000).default(200),
       pageToken: z.string().optional(),
     }),
     handler: async (args: any) => {

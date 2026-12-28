@@ -33,6 +33,16 @@ function validateAlias(alias: string): string {
   return alias;
 }
 
+export function validateAccountAlias(alias: string): string {
+  validateAlias(alias);
+  const aliases = listAccountAliases();
+  const existing = aliases.find((candidate) => candidate.toLowerCase() === alias.toLowerCase());
+  if (existing && !aliases.includes(alias)) {
+    throw new Error(`Account alias "${alias}" differs only by case from "${existing}". Use the existing spelling or a different name.`);
+  }
+  return alias;
+}
+
 function ensureSecureDirectory(directory: string): void {
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   try {
@@ -42,19 +52,22 @@ function ensureSecureDirectory(directory: string): void {
   }
 }
 
-export function listAccountAliases(): string[] {
+function storedAccountAliases(): string[] {
   try {
-    const aliases = fs
+    return fs
       .readdirSync(accountsDirectory(), { withFileTypes: true })
       .filter((entry) => entry.isFile() && entry.name.endsWith('.json'))
       .map((entry) => entry.name.slice(0, -5))
-      .filter((alias) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(alias))
-      .sort();
-    if (!aliases.includes(DEFAULT_ALIAS) && fs.existsSync(legacyTokenPath())) aliases.push(DEFAULT_ALIAS);
-    return aliases.sort();
+      .filter((alias) => /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(alias));
   } catch {
-    return fs.existsSync(legacyTokenPath()) ? [DEFAULT_ALIAS] : [];
+    return [];
   }
+}
+
+export function listAccountAliases(): string[] {
+  const aliases = storedAccountAliases();
+  if (!aliases.includes(DEFAULT_ALIAS) && fs.existsSync(legacyTokenPath())) aliases.push(DEFAULT_ALIAS);
+  return aliases.sort();
 }
 
 export function getDefaultAccount(): string | undefined {
@@ -68,7 +81,7 @@ export function getDefaultAccount(): string | undefined {
 }
 
 export function setDefaultAccount(alias: string): void {
-  validateAlias(alias);
+  validateAccountAlias(alias);
   if (!readAccountTokens(alias)) {
     throw new Error(`No credentials found for account "${alias}". Authorize it first.`);
   }
@@ -81,12 +94,12 @@ export function setDefaultAccount(alias: string): void {
 }
 
 export function resolveAccount(requested?: string): string {
-  if (requested) return validateAlias(requested);
+  if (requested) return validateAccountAlias(requested);
   const configured = process.env.YOUTUBE_PLUGIN_ACCOUNT || process.env.YOUTUBE_MCP_ACCOUNT;
-  if (configured) return validateAlias(configured);
+  if (configured) return validateAccountAlias(configured);
 
   const defaultAccount = getDefaultAccount();
-  if (defaultAccount) return defaultAccount;
+  if (defaultAccount) return validateAccountAlias(defaultAccount);
 
   const accounts = listAccountAliases();
   if (accounts.length === 1) return accounts[0]!;
@@ -102,34 +115,38 @@ function legacyTokenPath(): string {
 }
 
 export function readAccountTokens(alias: string): StoredTokens | null {
-  validateAlias(alias);
+  validateAccountAlias(alias);
   const filePath = path.join(accountsDirectory(), `${alias}.json`);
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as StoredTokens;
-    return parsed.access_token || parsed.refresh_token ? parsed : null;
-  } catch {
-    if (alias === DEFAULT_ALIAS) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(legacyTokenPath(), 'utf8')) as StoredTokens;
-        return parsed.access_token || parsed.refresh_token ? parsed : null;
-      } catch {
-        return null;
-      }
+  if (storedAccountAliases().includes(alias)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as StoredTokens;
+      return parsed.access_token || parsed.refresh_token ? parsed : null;
+    } catch {
+      // The legacy default is still available if its named token file cannot be read.
     }
-    return null;
   }
+  if (alias === DEFAULT_ALIAS) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(legacyTokenPath(), 'utf8')) as StoredTokens;
+      return parsed.access_token || parsed.refresh_token ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
-export function writeAccountTokens(alias: string, tokens: StoredTokens): void {
-  validateAlias(alias);
+export function writeAccountTokens(alias: string, tokens: StoredTokens, options: { refresh?: boolean } = {}): void {
+  validateAccountAlias(alias);
   const directory = accountsDirectory();
   ensureSecureDirectory(directory);
   const target = path.join(directory, `${alias}.json`);
   const temporary = `${target}.${process.pid}.tmp`;
-  const existing = readAccountTokens(alias);
+  const existing = options.refresh ? readAccountTokens(alias) : null;
   const merged = {
     ...tokens,
     ...(tokens.refresh_token || !existing?.refresh_token ? {} : { refresh_token: existing.refresh_token }),
+    ...(tokens.scope === undefined && existing?.scope !== undefined ? { scope: existing.scope } : {}),
   };
   fs.writeFileSync(temporary, JSON.stringify(merged, null, 2), { mode: 0o600 });
   try {
@@ -137,14 +154,29 @@ export function writeAccountTokens(alias: string, tokens: StoredTokens): void {
   } catch {
     // Windows does not support POSIX mode bits.
   }
-  fs.renameSync(temporary, target);
+  try {
+    // Exclusive creation prevents concurrent first-time writes from aliasing one file on Windows.
+    if (storedAccountAliases().includes(alias)) {
+      fs.renameSync(temporary, target);
+    } else {
+      try {
+        fs.linkSync(temporary, target);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOSYS' && code !== 'ENOTSUP' && code !== 'EPERM') throw error;
+        fs.copyFileSync(temporary, target, fs.constants.COPYFILE_EXCL);
+      }
+    }
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
 export function removeAccount(alias: string): void {
-  validateAlias(alias);
+  validateAccountAlias(alias);
   const filePath = path.join(accountsDirectory(), `${alias}.json`);
   const legacyPath = alias === DEFAULT_ALIAS ? legacyTokenPath() : undefined;
-  const hasAccountFile = fs.existsSync(filePath);
+  const hasAccountFile = storedAccountAliases().includes(alias);
   const hasLegacyFile = Boolean(legacyPath && fs.existsSync(legacyPath));
   if (!hasAccountFile && !hasLegacyFile) throw new Error(`Account "${alias}" was not found.`);
   if (hasAccountFile) fs.unlinkSync(filePath);

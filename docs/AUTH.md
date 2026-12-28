@@ -16,6 +16,8 @@
 
 Each authorization uses its own refresh token and cached OAuth client. For Brand Accounts, complete a separate consent flow for each channel you intend to control and verify the resulting channel with `youtube_get_channel`.
 
+Use the original capitalization of an account alias. Choose a distinct name for each account, including when names would differ only by capitalization.
+
 ## Account selection
 
 Every YouTube tool accepts an optional `account` alias:
